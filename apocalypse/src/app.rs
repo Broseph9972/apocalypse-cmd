@@ -2,6 +2,7 @@ use crate::data::{AppConfig, Content};
 use crate::llm::{self, LlmEvent};
 use crate::setup;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind};
+use ratatui::style::Color;
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, Sender};
 
@@ -117,43 +118,72 @@ impl LlmState {
     }
 }
 
-/// The emergency content modules offered by the setup page. (name, one-line
-/// description)
-pub const EMERGENCY_OPTIONS: [(&str, &str); 5] = [
+/// The emergency content modules offered by the setup page.
+/// (name, one-line description, on-disk size in bytes, recommended?, bar color)
+pub const EMERGENCY_OPTIONS: [(&str, &str, u64, bool, Color); 5] = [
     (
         "basic electronics",
         "wiring, batteries, solar, fuses",
+        50_000_000, // ~50 MB
+        true,
+        Color::LightCyan,
     ),
     (
         "linux commands",
         "the most useful commands, cheatsheet style",
+        20_000_000, // ~20 MB
+        true,
+        Color::LightMagenta,
     ),
     (
         "nature survival",
         "water, fire, shelter, food",
+        80_000_000, // ~80 MB
+        false,
+        Color::LightGreen,
     ),
-    ("books", "classics to read offline"),
+    (
+        "books",
+        "classics to read offline",
+        2_000_000_000, // ~2 GB
+        false,
+        Color::LightYellow,
+    ),
     (
         "wikipedia (via kiwix)",
         "the whole encyclopedia, offline. coming soon",
+        100_000_000_000, // ~100 GB
+        false,
+        Color::Blue,
     ),
 ];
+
+/// The next step in the automatic "install everything" chain that runs after
+/// finishing the wizard.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SetupPhase {
+    Install,
+    Serve,
+    Pull,
+}
 
 pub struct SetupState {
     pub step: usize,
     pub sel: usize,
     pub zip: bool,
     pub ollama: bool,
-    /// "auto" | "small" | "medium"
+    /// "auto" | "low" | "medium" | "high"
     pub model_choice: String,
     pub emergency: Vec<bool>,
-    pub hw: setup::Hardware,
+    pub perf: setup::Hardware,
     pub disks: Vec<setup::Disk>,
     pub main_mount: String,
     pub ollama_bin: bool,
     pub pm: &'static str,
     pub msg: String,
     pub done: bool,
+    /// Non-None while the post-finish install chain is running.
+    pub phase: Option<SetupPhase>,
 }
 
 pub struct App {
@@ -216,13 +246,14 @@ impl App {
                 ollama: true,
                 model_choice: "auto".to_string(),
                 emergency: vec![true, true, false, false, false],
-                hw: setup::detect_hardware(),
+                perf: setup::detect_hardware(),
                 disks,
                 main_mount,
                 ollama_bin: setup::ollama_installed(),
                 pm: setup::package_manager(),
                 msg: String::new(),
                 done: false,
+                phase: None,
             },
             manual_sel: 0,
             manual_offset: 0,
@@ -295,6 +326,11 @@ impl App {
                     }
                 }
                 LlmEvent::Done(ok, msg) => {
+                    if self.setup.phase.is_some() && self.page() == Tab::Setup {
+                        let ph = self.setup.phase.take().unwrap();
+                        self.advance_setup_phase(ph, ok, msg);
+                        continue;
+                    }
                     match self.busy.take() {
                         Some((Busy::Chat, _)) => {
                             let text = if ok {
@@ -404,7 +440,7 @@ impl App {
             }
             Tab::Setup => {
                 let n = self.setup_options_len();
-                self.setup.sel = clamp(self.setup.sel, d, n);
+                self.setup.sel = wrap(self.setup.sel, d, n);
             }
             _ => {}
         }
@@ -465,7 +501,7 @@ impl App {
         match self.setup.step {
             0 => 1,
             1 | 2 => 2,
-            3 => 3,
+            3 => 4,
             4 => EMERGENCY_OPTIONS.len(),
             5 => 1,
             _ => 1,
@@ -489,7 +525,8 @@ impl App {
                 self.setup.sel = 0; // default: auto
             }
             3 => {
-                self.setup.model_choice = ["auto", "small", "medium"][self.setup.sel].to_string();
+                self.setup.model_choice =
+                    ["auto", "low", "medium", "high"][self.setup.sel].to_string();
                 self.setup.step = 4;
                 self.setup.sel = 0;
             }
@@ -536,10 +573,7 @@ impl App {
     }
 
     fn pull_chosen_model(&mut self) {
-        let model = match self.setup.model_choice.as_str() {
-            "medium" => setup::MEDIUM_MODEL,
-            _ => setup::SMALL_MODEL,
-        };
+        let model = setup::model_for(&self.setup.model_choice, &self.setup.perf);
         if !self.llm.alive {
             self.setup.msg = "Ollama is not running. Start it from the LLM page first.".to_string();
             return;
@@ -569,17 +603,7 @@ impl App {
                 }
             })
             .collect();
-        match self.cfg.model_choice.as_str() {
-            "small" => self.cfg.model = setup::SMALL_MODEL.to_string(),
-            "medium" => self.cfg.model = setup::MEDIUM_MODEL.to_string(),
-            _ => {
-                self.cfg.model = if setup::recommend(&self.setup.hw) == "medium" {
-                    setup::MEDIUM_MODEL.to_string()
-                } else {
-                    setup::SMALL_MODEL.to_string()
-                };
-            }
-        }
+        self.cfg.model = setup::model_for(&self.cfg.model_choice, &self.setup.perf).to_string();
         self.llm.model = self.cfg.model.clone();
 
         match self.cfg.save() {
@@ -599,6 +623,59 @@ impl App {
                     .push_str(&format!("Could not make the package: {e}. ")),
             }
         }
+
+        // Install the AI along with everything else.
+        if self.cfg.install_ollama && !self.setup.ollama_bin {
+            self.setup.phase = Some(SetupPhase::Install);
+            self.busy_lines.clear();
+            self.busy = Some((Busy::Serve, "Installing Ollama...".to_string()));
+            llm::run_shell_async(
+                setup::install_command(self.setup.pm),
+                "Installing Ollama...",
+                self.tx.clone(),
+            );
+        } else if self.cfg.install_ollama && !self.llm.alive {
+            self.setup.phase = Some(SetupPhase::Serve);
+            self.busy = Some((Busy::Serve, "Starting Ollama server...".to_string()));
+            llm::serve_async(self.tx.clone());
+        } else if self.cfg.install_ollama {
+            self.start_pull();
+        }
+    }
+
+    /// Advance the automatic install chain after a background step finishes.
+    fn advance_setup_phase(&mut self, ph: SetupPhase, ok: bool, msg: String) {
+        if !ok {
+            self.busy = None;
+            self.setup.msg.push_str(&format!("  ⚠ {msg}"));
+            return;
+        }
+        match ph {
+            SetupPhase::Install => {
+                self.setup.ollama_bin = setup::ollama_installed();
+                if self.llm.alive {
+                    self.start_pull();
+                } else {
+                    self.setup.phase = Some(SetupPhase::Serve);
+                    self.busy = Some((Busy::Serve, "Starting Ollama server...".to_string()));
+                    llm::serve_async(self.tx.clone());
+                }
+            }
+            SetupPhase::Serve => self.start_pull(),
+            SetupPhase::Pull => {
+                self.busy = None;
+                self.setup.msg.push_str(" AI installed and ready.");
+                self.refresh_llm();
+            }
+        }
+    }
+
+    fn start_pull(&mut self) {
+        let model = setup::model_for(&self.cfg.model_choice, &self.setup.perf).to_string();
+        self.setup.phase = Some(SetupPhase::Pull);
+        self.busy_lines.clear();
+        self.busy = Some((Busy::Pull, format!("Downloading {model}...")));
+        llm::pull_async(&model, self.tx.clone());
     }
 
     fn send_message(&mut self) {
@@ -734,6 +811,15 @@ fn clamp(cur: usize, d: isize, len: usize) -> usize {
         cur.saturating_add(d as usize)
     };
     next.min(len - 1)
+}
+
+/// Move a selection by `d`, wrapping around the ends so lists loop.
+fn wrap(cur: usize, d: isize, len: usize) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    let n = len as isize;
+    (((cur as isize + d) % n) + n) as usize % len
 }
 
 /// Move a scroll position by `d`, clamped to the number of wrapped lines.

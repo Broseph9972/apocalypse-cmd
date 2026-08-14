@@ -1,23 +1,65 @@
 use std::path::Path;
 
 // ---------------------------------------------------------------------------
-// Model names and approximate on-disk sizes (used for storage projections).
+// Model tiers and approximate on-disk sizes (used for storage projections).
 // ---------------------------------------------------------------------------
 
-pub const SMALL_MODEL: &str = "qwen2.5:0.5b";
+pub const LOW_MODEL: &str = "qwen2.5:0.5b";
 pub const MEDIUM_MODEL: &str = "qwen2.5:3b";
-pub const SMALL_MODEL_BYTES: u64 = 400_000_000; // ~0.4 GB
+pub const HIGH_MODEL: &str = "qwen2.5:7b";
+pub const LOW_MODEL_BYTES: u64 = 400_000_000; // ~0.4 GB
 pub const MEDIUM_MODEL_BYTES: u64 = 2_000_000_000; // ~2 GB
+pub const HIGH_MODEL_BYTES: u64 = 4_700_000_000; // ~4.7 GB
 pub const OLLAMA_RUNTIME_BYTES: u64 = 2_500_000_000; // ~2.5 GB unpacked
 
+/// The human label shown for a model tier. "low" | "medium" | "high".
+pub fn tier_label(t: &str) -> &'static str {
+    match t {
+        "medium" => "Medium",
+        "high" => "High",
+        _ => "Low",
+    }
+}
+
+/// The actual Ollama model name for a tier.
+pub fn tier_model(t: &str) -> &'static str {
+    match t {
+        "medium" => MEDIUM_MODEL,
+        "high" => HIGH_MODEL,
+        _ => LOW_MODEL,
+    }
+}
+
+/// Approximate on-disk size in bytes of a tier's model.
+pub fn tier_bytes(t: &str) -> u64 {
+    match t {
+        "medium" => MEDIUM_MODEL_BYTES,
+        "high" => HIGH_MODEL_BYTES,
+        _ => LOW_MODEL_BYTES,
+    }
+}
+
+/// Map a config `model_choice` ("auto"|"low"|"medium"|"high") to a tier.
+/// "auto" runs the hardware test.
+pub fn model_for(choice: &str, perf: &Hardware) -> &'static str {
+    match choice {
+        "low" => LOW_MODEL,
+        "medium" => MEDIUM_MODEL,
+        "high" => HIGH_MODEL,
+        _ => tier_model(tier(perf)),
+    }
+}
+
 // ---------------------------------------------------------------------------
-// Hardware "stress test" - a quick honest look at the machine.
+// A quick look at the machine + a short CPU performance test.
 // ---------------------------------------------------------------------------
 
 pub struct Hardware {
     pub cpus: usize,
     pub ram_mb: u64,
     pub gpu: bool,
+    /// Ops/sec measured by a short multi-threaded CPU test (higher = faster).
+    pub score: u64,
 }
 
 pub fn detect_hardware() -> Hardware {
@@ -25,15 +67,59 @@ pub fn detect_hardware() -> Hardware {
         cpus: cpu_count(),
         ram_mb: mem_mb(),
         gpu: gpu_present(),
+        score: cpu_score(),
     }
 }
 
-pub fn recommend(hw: &Hardware) -> &'static str {
-    if hw.ram_mb >= 8192 && (hw.gpu || hw.cpus >= 8) {
+/// Placeholder benchmark thresholds. The exact numbers come later.
+pub const BENCH_MEDIUM: u64 = 1_000_000_000_000;
+pub const BENCH_HIGH: u64 = 3_000_000_000_000;
+
+/// Decide which model tier this machine can handle. "low" | "medium" | "high".
+pub fn tier(hw: &Hardware) -> &'static str {
+    if hw.score >= BENCH_HIGH || (hw.ram_mb >= 16_384 && hw.gpu) {
+        "high"
+    } else if hw.score >= BENCH_MEDIUM || (hw.ram_mb >= 8192 && (hw.gpu || hw.cpus >= 8)) {
         "medium"
     } else {
-        "small"
+        "low"
     }
+}
+
+/// Run a short (~120ms) multi-threaded CPU test and return ops/sec.
+fn cpu_score() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{Duration, Instant};
+
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2)
+        .min(16);
+    let start = Instant::now();
+    let deadline = start + Duration::from_millis(120);
+    let total_ops = AtomicU64::new(0);
+    std::thread::scope(|s| {
+        for _ in 0..threads {
+            s.spawn(|| {
+                let mut x: u64 = 0x9E37_79B9;
+                let mut local: u64 = 0;
+                loop {
+                    for _ in 0..20_000 {
+                        x = x.wrapping_mul(1_000_003).wrapping_add(12345);
+                        x ^= x >> 17;
+                        x ^= x << 31;
+                    }
+                    local += 20_000;
+                    if Instant::now() >= deadline {
+                        break;
+                    }
+                }
+                total_ops.fetch_add(local, Ordering::Relaxed);
+            });
+        }
+    });
+    let secs = Instant::now().duration_since(start).as_secs_f64().max(0.001);
+    (total_ops.load(Ordering::Relaxed) as f64 / secs) as u64
 }
 
 fn cpu_count() -> usize {

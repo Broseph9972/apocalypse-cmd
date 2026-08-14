@@ -477,7 +477,7 @@ fn draw_setup(frame: &mut Frame, area: Rect, app: &App) {
     );
 
     let storage_h: u16 = match app.setup.step {
-        2 | 3 | 5 => storage_height(app),
+        2..=5 => storage_height(app),
         _ => 0,
     };
     let [top, storage] = v_bottom(body, storage_h);
@@ -517,7 +517,7 @@ fn draw_setup_top(frame: &mut Frame, area: Rect, app: &App) {
                 Style::new().fg(DIM),
             )));
             lines.push(Line::raw(""));
-            push_option(&mut lines, 0, 0, "Continue", "");
+            push_option(&mut lines, 0, 0, "Continue", "", false);
         }
         1 => {
             push_question(
@@ -527,16 +527,18 @@ fn draw_setup_top(frame: &mut Frame, area: Rect, app: &App) {
             push_option(
                 &mut lines,
                 s.sel,
-                1,
-                "Yes — one file that unpacks and runs itself",
-                "needs only 'gzip' on the machine you use it on",
+                0,
+                "No — keep it as a folder",
+                "you can always make one later",
+                false,
             );
             push_option(
                 &mut lines,
                 s.sel,
-                0,
-                "No — keep it as a folder",
-                "you can always make one later",
+                1,
+                "Yes — one file that unpacks and runs itself",
+                "needs only 'gzip' on the machine you use it on",
+                true,
             );
         }
         2 => {
@@ -547,16 +549,18 @@ fn draw_setup_top(frame: &mut Frame, area: Rect, app: &App) {
             push_option(
                 &mut lines,
                 s.sel,
-                1,
-                "Yes — download once now, works forever offline after that",
-                "about 2.5 GB of disk space",
+                0,
+                "No — skip the AI helper",
+                "the manual and guides still work fine",
+                false,
             );
             push_option(
                 &mut lines,
                 s.sel,
-                0,
-                "No — skip the AI helper",
-                "the manual and guides still work fine",
+                1,
+                "Yes — download once now, works forever offline after that",
+                "about 2.5 GB of disk space",
+                true,
             );
             if s.sel == 1 {
                 lines.push(Line::raw(""));
@@ -579,27 +583,32 @@ fn draw_setup_top(frame: &mut Frame, area: Rect, app: &App) {
                         Style::new().fg(Color::Yellow),
                     )));
                     lines.push(Line::from(Span::styled(
-                        "  Press i to run it now (needs internet while you prepare).",
+                        "  It gets installed when you finish. Press i to run it now.",
                         Style::new().fg(DIM),
                     )));
                 }
             }
         }
         3 => {
-            push_question(&mut lines, "Which AI model should it use?");
+            push_question(
+                &mut lines,
+                "Which AI model should it use?  (Auto runs a quick test)",
+            );
             push_option(
                 &mut lines,
                 s.sel,
                 0,
-                "Auto — let it pick from this machine",
-                "checks your CPU, RAM and GPU",
+                "Auto — run a quick test and pick for this machine",
+                "benchmarks your CPU, RAM and GPU",
+                true,
             );
             push_option(
                 &mut lines,
                 s.sel,
                 1,
-                format!("Super small ({})", setup::SMALL_MODEL),
+                format!("Low ({})", setup::LOW_MODEL),
                 "about 0.4 GB, runs on almost anything",
+                false,
             );
             push_option(
                 &mut lines,
@@ -607,21 +616,40 @@ fn draw_setup_top(frame: &mut Frame, area: Rect, app: &App) {
                 2,
                 format!("Medium ({})", setup::MEDIUM_MODEL),
                 "about 2 GB, better answers, wants ~8 GB RAM",
+                false,
+            );
+            push_option(
+                &mut lines,
+                s.sel,
+                3,
+                format!("High ({})", setup::HIGH_MODEL),
+                "about 4.7 GB, best answers, wants a fast machine",
+                false,
             );
             lines.push(Line::raw(""));
-            let hw = &s.hw;
+            let p = &s.perf;
+            let picked = setup::tier(p);
             lines.push(Line::from(Span::styled(
                 format!(
-                    "  This machine: {} CPUs · {} GB RAM · GPU: {} → recommended: {}",
-                    hw.cpus,
-                    hw.ram_mb / 1024,
-                    if hw.gpu { "yes" } else { "no" },
-                    setup::recommend(hw),
+                    "  This machine: {} CPUs · {} GB RAM · GPU: {} · test: {} ops/s → picks: {}",
+                    p.cpus,
+                    p.ram_mb / 1024,
+                    if p.gpu { "yes" } else { "no" },
+                    fmt_score(p.score),
+                    setup::tier_label(picked),
                 ),
                 Style::new().fg(Color::Gray),
             )));
             lines.push(Line::from(Span::styled(
-                "  Press i to download the chosen model now (needs Ollama running).",
+                format!(
+                    "  {} model: {}",
+                    setup::tier_label(picked),
+                    setup::tier_model(picked),
+                ),
+                Style::new().fg(Color::Gray),
+            )));
+            lines.push(Line::from(Span::styled(
+                "  It downloads when you finish (needs internet then).",
                 Style::new().fg(DIM),
             )));
         }
@@ -630,7 +658,7 @@ fn draw_setup_top(frame: &mut Frame, area: Rect, app: &App) {
                 &mut lines,
                 "What should this app keep for emergencies?  (Space to tick)",
             );
-            for (i, (name, desc)) in EMERGENCY_OPTIONS.iter().enumerate() {
+            for (i, (name, desc, _size, rec, _color)) in EMERGENCY_OPTIONS.iter().enumerate() {
                 push_check(
                     &mut lines,
                     s.sel,
@@ -638,6 +666,7 @@ fn draw_setup_top(frame: &mut Frame, area: Rect, app: &App) {
                     name,
                     desc,
                     s.emergency.get(i).copied().unwrap_or(false),
+                    *rec,
                 );
             }
             lines.push(Line::raw(""));
@@ -647,18 +676,15 @@ fn draw_setup_top(frame: &mut Frame, area: Rect, app: &App) {
             )));
         }
         5 => {
-            let rec = setup::recommend(&s.hw);
+            let picked = setup::tier(&s.perf);
             let model = match s.model_choice.as_str() {
-                "small" => format!("Super small ({})", setup::SMALL_MODEL),
+                "low" => format!("Low ({})", setup::LOW_MODEL),
                 "medium" => format!("Medium ({})", setup::MEDIUM_MODEL),
+                "high" => format!("High ({})", setup::HIGH_MODEL),
                 _ => format!(
                     "Auto → {} ({})",
-                    rec,
-                    if rec == "medium" {
-                        setup::MEDIUM_MODEL
-                    } else {
-                        setup::SMALL_MODEL
-                    },
+                    setup::tier_label(picked),
+                    setup::tier_model(picked),
                 ),
             };
             let emergency: Vec<String> = s
@@ -705,7 +731,14 @@ fn draw_setup_top(frame: &mut Frame, area: Rect, app: &App) {
                 Span::styled(emergency, Style::new().fg(Color::White)),
             ]));
             lines.push(Line::raw(""));
-            push_option(&mut lines, s.sel, 0, "Finish setup", "saves settings and builds the package");
+            push_option(
+                &mut lines,
+                s.sel,
+                0,
+                "Finish setup",
+                "saves settings, builds the package and installs the AI",
+                false,
+            );
             if s.done {
                 lines.push(Line::raw(""));
                 lines.push(Line::from(vec![
@@ -749,7 +782,14 @@ fn push_question(lines: &mut Vec<Line<'static>>, q: &str) {
     lines.push(Line::raw(""));
 }
 
-fn push_option(lines: &mut Vec<Line<'static>>, sel: usize, idx: usize, label: impl Into<String>, hint: &str) {
+fn push_option(
+    lines: &mut Vec<Line<'static>>,
+    sel: usize,
+    idx: usize,
+    label: impl Into<String>,
+    hint: &str,
+    rec: bool,
+) {
     let is_sel = idx == sel;
     let style = if is_sel {
         Style::new()
@@ -763,11 +803,18 @@ fn push_option(lines: &mut Vec<Line<'static>>, sel: usize, idx: usize, label: im
         Span::raw(if is_sel { " > " } else { "   " }),
         Span::styled(label.into(), style),
     ]));
-    if !hint.is_empty() {
-        lines.push(Line::from(vec![
-            Span::raw("     "),
-            Span::styled(hint.to_string(), Style::new().fg(DIM)),
-        ]));
+    if !hint.is_empty() || rec {
+        let mut spans = vec![Span::raw("     ")];
+        if !hint.is_empty() {
+            spans.push(Span::styled(hint.to_string(), Style::new().fg(DIM)));
+        }
+        if rec {
+            spans.push(Span::styled(
+                " ✦ Recommended in a real apocalypse",
+                Style::new().fg(Color::Yellow),
+            ));
+        }
+        lines.push(Line::from(spans));
     }
 }
 
@@ -778,6 +825,7 @@ fn push_check(
     label: &str,
     hint: &str,
     checked: bool,
+    rec: bool,
 ) {
     let is_sel = idx == sel;
     let style = if is_sel {
@@ -793,6 +841,18 @@ fn push_check(
         Span::styled(if checked { "[x]" } else { "[ ]" }, style),
         Span::raw(" "),
         Span::styled(label.to_string(), style),
+        if rec {
+            Span::styled(
+                " ✦ Recommended in a real apocalypse",
+                if is_sel {
+                    style
+                } else {
+                    Style::new().fg(Color::Yellow)
+                },
+            )
+        } else {
+            Span::raw("")
+        },
     ]));
     if !hint.is_empty() {
         lines.push(Line::from(vec![
@@ -803,53 +863,82 @@ fn push_check(
 }
 
 // ---------------------------------------------------------------------------
-// Storage graph
+// Storage bar
 // ---------------------------------------------------------------------------
-
-fn resolved_model(app: &App) -> &'static str {
-    let c: &str = match (app.setup.step, app.setup.sel) {
-        (3, 1) => "small",
-        (3, 2) => "medium",
-        _ => &app.setup.model_choice,
-    };
-    match c {
-        "small" => "small",
-        "medium" => "medium",
-        _ => setup::recommend(&app.setup.hw),
-    }
-}
 
 fn storage_height(app: &App) -> u16 {
     if app.setup.disks.is_empty() {
         return 2;
     }
-    let other = app.setup.disks.len().saturating_sub(1).min(2);
-    let mut h = 4; // main disk title, bar, legend, blank
-    if other > 0 {
-        h += 1 + other + 1; // OTHER DRIVES header, rows, blank
+    let mut h = 4; // title, bar, planned legend, summary
+    if planned_over(app).is_some() {
+        h += 1; // warning line
     }
-    h += 1 + planned_items(app).len() * 2 + 1; // PLANNED header, item rows, blank
     (h + 2) as u16 // margins
 }
 
-fn planned_items(app: &App) -> Vec<(&'static str, u64)> {
+/// Short label for an emergency module used inside the bar.
+fn short_label(name: &str) -> &str {
+    if name.starts_with("wikipedia") {
+        "Wikipedia"
+    } else {
+        name.split_whitespace().next().unwrap_or(name)
+    }
+}
+
+/// The model tier that the current choice (or Auto) resolves to.
+fn resolved_tier(app: &App) -> &'static str {
+    match (app.setup.step, app.setup.sel) {
+        (3, 1) => "low",
+        (3, 2) => "medium",
+        (3, 3) => "high",
+        _ => match app.setup.model_choice.as_str() {
+            "low" => "low",
+            "medium" => "medium",
+            "high" => "high",
+            _ => setup::tier(&app.setup.perf),
+        },
+    }
+}
+
+/// Everything the install will add: (label, bytes, bar color).
+fn planned_segments(app: &App) -> Vec<(String, u64, Color)> {
     let mut v = Vec::new();
     if app.setup.ollama {
-        v.push(("Ollama server", setup::OLLAMA_RUNTIME_BYTES));
+        v.push((
+            "Ollama".to_string(),
+            setup::OLLAMA_RUNTIME_BYTES,
+            Color::Yellow,
+        ));
     }
-    let (name, size) = match resolved_model(app) {
-        "medium" => (
-            "Model (medium qwen2.5:3b)",
-            setup::MEDIUM_MODEL_BYTES,
-        ),
-        _ => ("Model (small qwen2.5:0.5b)", setup::SMALL_MODEL_BYTES),
-    };
-    v.push((name, size));
+    v.push((
+        "Model".to_string(),
+        setup::tier_bytes(resolved_tier(app)),
+        Color::Magenta,
+    ));
+    for (i, on) in app.setup.emergency.iter().enumerate() {
+        if *on {
+            let (name, _desc, size, _rec, color) = EMERGENCY_OPTIONS[i];
+            v.push((short_label(name).to_string(), size, color));
+        }
+    }
     v
 }
 
 fn planned_bytes(app: &App) -> u64 {
-    planned_items(app).iter().map(|(_, s)| s).sum()
+    planned_segments(app).iter().map(|(_, s, _)| *s).sum()
+}
+
+/// If the plan doesn't fit on the main disk, return the overrun in bytes.
+fn planned_over(app: &App) -> Option<u64> {
+    let disk = app
+        .setup
+        .disks
+        .iter()
+        .find(|d| d.mount == app.setup.main_mount)
+        .or_else(|| app.setup.disks.first())?;
+    let planned = planned_bytes(app);
+    (planned > disk.free).then_some(planned - disk.free)
 }
 
 fn draw_storage(frame: &mut Frame, area: Rect, app: &App) {
@@ -863,11 +952,13 @@ fn draw_storage(frame: &mut Frame, area: Rect, app: &App) {
         .or_else(|| app.setup.disks.first());
 
     if let Some(disk) = main {
-        let planned = planned_bytes(app);
+        let segs = planned_segments(app);
+        let planned: u64 = segs.iter().map(|(_, s, _)| *s).sum();
         let free_after = disk.free.saturating_sub(planned);
+
         lines.push(Line::from(vec![
             Span::styled(
-                "  MAIN DISK ",
+                "  STORAGE  ",
                 Style::new().fg(FOCUS).add_modifier(Modifier::BOLD),
             ),
             Span::styled(
@@ -875,14 +966,28 @@ fn draw_storage(frame: &mut Frame, area: Rect, app: &App) {
                 Style::new().fg(DIM),
             ),
         ]));
-        lines.push(color_bar(
-            inner_w,
-            &[
-                (disk.used, Color::DarkGray),
-                (planned, Color::Yellow),
-                (free_after, Color::Green),
-            ],
-        ));
+
+        let mut parts: Vec<(String, u64, Color)> = Vec::new();
+        parts.push(("used".to_string(), disk.used, Color::DarkGray));
+        parts.extend(segs.clone());
+        parts.push(("free".to_string(), free_after, Color::Green));
+        lines.push(labeled_bar(inner_w, &parts));
+
+        // Legend of what the install adds, color-coded to the bar.
+        let mut spans = vec![Span::raw("  ")];
+        for (i, (name, size, color)) in segs.iter().enumerate() {
+            if i > 0 {
+                spans.push(Span::raw(" · "));
+            }
+            spans.push(Span::styled(
+                format!("+{} {}", gb(*size), name),
+                Style::new().fg(*color).add_modifier(Modifier::BOLD),
+            ));
+        }
+        if !segs.is_empty() {
+            lines.push(Line::from(spans));
+        }
+
         lines.push(Line::from(Span::styled(
             format!(
                 "  {} used · {} free · {} free after installs",
@@ -892,65 +997,25 @@ fn draw_storage(frame: &mut Frame, area: Rect, app: &App) {
             ),
             Style::new().fg(Color::Gray),
         )));
-        lines.push(Line::raw(""));
 
-        let others: Vec<&setup::Disk> = app
-            .setup
-            .disks
-            .iter()
-            .filter(|d| d.mount != disk.mount)
-            .collect();
-        if !others.is_empty() {
-            lines.push(Line::from(Span::styled(
-                "  OTHER DRIVES",
-                Style::new().fg(FOCUS).add_modifier(Modifier::BOLD),
-            )));
-            for d in others.iter().take(2) {
-                let label = format!("  {} ", trim_mount(&d.mount));
-                let mut row = vec![Span::styled(label, Style::new().fg(DIM))];
-                row.extend(color_bar_spans(
-                    inner_w.saturating_sub(26),
-                    &[(d.used, Color::DarkGray), (d.free, Color::Green)],
-                ));
-                row.push(Span::styled(
-                    format!("  {} free", gb(d.free)),
-                    Style::new().fg(Color::Gray),
-                ));
-                lines.push(Line::from(row));
-            }
-            lines.push(Line::raw(""));
-        }
-
-        lines.push(Line::from(vec![
-            Span::styled(
-                "  PLANNED ",
-                Style::new().fg(FOCUS).add_modifier(Modifier::BOLD),
-            ),
-            Span::styled("(yellow in the bar above)", Style::new().fg(DIM)),
-        ]));
-        for (name, size) in planned_items(app) {
-            let col = fit_color(disk.free, size);
-            let after = disk.free.saturating_sub(size);
-            let bar = color_bar(
-                inner_w.saturating_sub(26),
-                &[
-                    (size, col),
-                    (after, if size > disk.free { Color::LightRed } else { Color::Green }),
-                ],
-            );
+        if let Some(_over) = planned_over(app) {
             lines.push(Line::from(vec![
                 Span::styled(
-                    format!("  {name:<20} "),
-                    Style::new().fg(Color::White),
+                    "  ! ",
+                    Style::new()
+                        .fg(Color::LightRed)
+                        .add_modifier(Modifier::BOLD),
                 ),
                 Span::styled(
-                    format!("+{}  →  {} free", gb(size), gb(after)),
-                    Style::new().fg(col).add_modifier(Modifier::BOLD),
+                    format!(
+                        "Needs {} but only {} are free — pick smaller modules or skip the AI.",
+                        gb(planned),
+                        gb(disk.free),
+                    ),
+                    Style::new().fg(Color::LightRed),
                 ),
             ]));
-            lines.push(bar);
         }
-        lines.push(Line::raw(""));
     } else {
         lines.push(Line::from(Span::styled(
             "  STORAGE — could not read disk usage.",
@@ -967,8 +1032,58 @@ fn draw_storage(frame: &mut Frame, area: Rect, app: &App) {
     );
 }
 
-fn trim_mount(m: &str) -> &str {
-    if m.len() <= 22 { m } else { &m[..22] }
+/// One bar row: each part becomes a colored block with a `│` divider between
+/// segments. A segment wide enough shows its label, otherwise just the color.
+fn labeled_bar(width: u16, parts: &[(String, u64, Color)]) -> Line<'static> {
+    let w = width as usize;
+    let total: u64 = parts.iter().map(|(_, s, _)| *s).sum();
+    let total = total.max(1);
+    let n_seg = parts.len();
+    let cells = w.saturating_sub(n_seg.saturating_sub(1)).max(1);
+
+    let mut seg_w: Vec<usize> = Vec::new();
+    let mut sum = 0usize;
+    for (i, (_, s, _)) in parts.iter().enumerate() {
+        let n = ((*s as f64 / total as f64) * cells as f64).round() as usize;
+        let n = n.max(1).min(cells.saturating_sub(sum));
+        seg_w.push(n);
+        sum += n;
+        if i == n_seg - 1 {
+            let extra = cells.saturating_sub(sum);
+            if let Some(last) = seg_w.last_mut() {
+                *last += extra;
+            }
+        }
+    }
+
+    let mut spans = Vec::new();
+    for (i, ((label, _, color), n)) in parts.iter().zip(seg_w.iter()).enumerate() {
+        let lw = label.chars().count();
+        let mut seg = String::new();
+        if *n >= lw + 2 {
+            let pad = (*n - lw) / 2;
+            seg.push_str(&" ".repeat(pad));
+            seg.push_str(label);
+            seg.push_str(&" ".repeat(*n - pad - lw));
+        } else {
+            seg.push_str(&"█".repeat(*n));
+        }
+        spans.push(Span::styled(seg, Style::new().fg(*color)));
+        if i < n_seg - 1 {
+            spans.push(Span::styled("│", Style::new().fg(Color::White)));
+        }
+    }
+    Line::from(spans)
+}
+
+fn fmt_score(score: u64) -> String {
+    if score >= 1_000_000_000 {
+        format!("{:.1}B", score as f64 / 1e9)
+    } else if score >= 1_000_000 {
+        format!("{:.1}M", score as f64 / 1e6)
+    } else {
+        score.to_string()
+    }
 }
 
 fn gb(b: u64) -> String {
@@ -977,47 +1092,6 @@ fn gb(b: u64) -> String {
     } else {
         format!("{:.0} MB", b as f64 / 1e6)
     }
-}
-
-fn fit_color(free: u64, size: u64) -> Color {
-    let after = free.saturating_sub(size);
-    if size > free || after < 1_000_000_000 {
-        Color::LightRed
-    } else if after < 5_000_000_000 {
-        Color::Yellow
-    } else {
-        Color::Green
-    }
-}
-
-/// One row of bar cells: each (size, color) becomes a proportional block of
-/// `█`, leftover space is dim `░`.
-fn color_bar(width: u16, parts: &[(u64, Color)]) -> Line<'static> {
-    let spans = color_bar_spans(width, parts);
-    Line::from(spans)
-}
-
-fn color_bar_spans(width: u16, parts: &[(u64, Color)]) -> Vec<Span<'static>> {
-    let total: u64 = parts.iter().map(|(s, _)| *s).sum();
-    let total = total.max(1);
-    let w = width as usize;
-    let mut spans = Vec::new();
-    let mut filled = 0usize;
-    for (size, color) in parts {
-        let n = ((*size as f64 / total as f64) * w as f64).round() as usize;
-        let n = n.min(w.saturating_sub(filled));
-        if n > 0 {
-            spans.push(Span::styled("█".repeat(n), Style::new().fg(*color)));
-            filled += n;
-        }
-    }
-    if filled < w {
-        spans.push(Span::styled(
-            "░".repeat(w.saturating_sub(filled)),
-            Style::new().fg(DIM),
-        ));
-    }
-    spans
 }
 
 // ---------------------------------------------------------------------------
@@ -1085,4 +1159,38 @@ fn guide_titles(app: &App) -> Vec<String> {
 
 fn term_names(app: &App) -> Vec<String> {
     app.content.terms.iter().map(|s| s.term.clone()).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::App;
+    use crate::data::{AppConfig, Content};
+    use crate::setup::Disk;
+
+    #[test]
+    fn warning_when_plan_exceeds_free_space() {
+        let mut app = App::new(Content::load(), AppConfig::default());
+        app.setup.main_mount = "/home".to_string();
+        app.setup.disks = vec![Disk {
+            mount: "/home".to_string(),
+            total: 100_000_000_000,
+            used: 95_000_000_000,
+            free: 3_000_000_000,
+        }];
+        assert!(planned_over(&app).is_some());
+    }
+
+    #[test]
+    fn no_warning_when_plan_fits() {
+        let mut app = App::new(Content::load(), AppConfig::default());
+        app.setup.main_mount = "/home".to_string();
+        app.setup.disks = vec![Disk {
+            mount: "/home".to_string(),
+            total: 1_000_000_000_000,
+            used: 100_000_000_000,
+            free: 900_000_000_000,
+        }];
+        assert!(planned_over(&app).is_none());
+    }
 }

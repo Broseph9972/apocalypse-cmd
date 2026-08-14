@@ -78,7 +78,7 @@ pub struct AppConfig {
     pub model: String,
     pub custom_model: String,
     pub system_prompt: String,
-    /// Setup answer: "auto" | "small" | "medium"
+    /// Setup answer: "auto" | "low" | "medium" | "high"
     pub model_choice: String,
     /// Setup answer: build a self-extracting package on finish.
     pub zip_package: bool,
@@ -92,7 +92,7 @@ impl Default for AppConfig {
     fn default() -> Self {
         AppConfig {
             base_url: "http://localhost:11434".to_string(),
-            model: crate::setup::SMALL_MODEL.to_string(),
+            model: crate::setup::LOW_MODEL.to_string(),
             custom_model: "apocalypse-troubleshooter".to_string(),
             system_prompt: DEFAULT_SYSTEM_PROMPT.to_string(),
             model_choice: "auto".to_string(),
