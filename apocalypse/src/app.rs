@@ -1,6 +1,8 @@
 use crate::data::{AppConfig, Content};
 use crate::llm::{self, LlmEvent};
+use crate::setup;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind};
+use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, Sender};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -10,15 +12,17 @@ pub enum Tab {
     Guides,
     Terms,
     Llm,
+    Setup,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 5] = [
+    pub const ALL: [Tab; 6] = [
         Tab::Home,
         Tab::Manual,
         Tab::Guides,
         Tab::Terms,
         Tab::Llm,
+        Tab::Setup,
     ];
 
     pub fn name(self) -> &'static str {
@@ -28,6 +32,7 @@ impl Tab {
             Tab::Guides => "GUIDES",
             Tab::Terms => "TERMS",
             Tab::Llm => "LLM",
+            Tab::Setup => "SETUP",
         }
     }
 }
@@ -112,11 +117,51 @@ impl LlmState {
     }
 }
 
+/// The emergency content modules offered by the setup page. (name, one-line
+/// description)
+pub const EMERGENCY_OPTIONS: [(&str, &str); 5] = [
+    (
+        "basic electronics",
+        "wiring, batteries, solar, fuses",
+    ),
+    (
+        "linux commands",
+        "the most useful commands, cheatsheet style",
+    ),
+    (
+        "nature survival",
+        "water, fire, shelter, food",
+    ),
+    ("books", "classics to read offline"),
+    (
+        "wikipedia (via kiwix)",
+        "the whole encyclopedia, offline. coming soon",
+    ),
+];
+
+pub struct SetupState {
+    pub step: usize,
+    pub sel: usize,
+    pub zip: bool,
+    pub ollama: bool,
+    /// "auto" | "small" | "medium"
+    pub model_choice: String,
+    pub emergency: Vec<bool>,
+    pub hw: setup::Hardware,
+    pub disks: Vec<setup::Disk>,
+    pub main_mount: String,
+    pub ollama_bin: bool,
+    pub pm: &'static str,
+    pub msg: String,
+    pub done: bool,
+}
+
 pub struct App {
     pub content: Content,
     pub cfg: AppConfig,
     pub tab: usize,
     pub tagline: String,
+    pub setup: SetupState,
 
     pub manual_sel: usize,
     pub manual_offset: usize,
@@ -145,11 +190,40 @@ impl App {
     pub fn new(content: Content, cfg: AppConfig) -> Self {
         let (tx, rx) = channel();
         let tagline = content.tagline();
+        let configured = crate::data::config_dir().join("config.json").exists();
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("apocalypse"));
+        let disks = setup::disks();
+        let main_mount = home
+            .as_deref()
+            .and_then(|h| setup::pick_main(&disks, h))
+            .or_else(|| setup::pick_main(&disks, &exe))
+            .map(|d| d.mount.clone())
+            .unwrap_or_default();
         App {
             content,
             cfg,
-            tab: 0,
+            tab: if configured {
+                0
+            } else {
+                Tab::ALL.iter().position(|t| *t == Tab::Setup).unwrap_or(0)
+            },
             tagline,
+            setup: SetupState {
+                step: 0,
+                sel: 0,
+                zip: true,
+                ollama: true,
+                model_choice: "auto".to_string(),
+                emergency: vec![true, true, false, false, false],
+                hw: setup::detect_hardware(),
+                disks,
+                main_mount,
+                ollama_bin: setup::ollama_installed(),
+                pm: setup::package_manager(),
+                msg: String::new(),
+                done: false,
+            },
             manual_sel: 0,
             manual_offset: 0,
             manual_scroll: 0,
@@ -274,12 +348,16 @@ impl App {
             KeyCode::Down => self.move_sel(1),
             KeyCode::Enter => self.activate(),
             KeyCode::Backspace => {
-                if self.llm.input_focus && self.page() == Tab::Llm {
+                if self.page() == Tab::Setup {
+                    self.setup_back();
+                } else if self.llm.input_focus && self.page() == Tab::Llm {
                     self.llm.input.pop();
                 }
             }
             KeyCode::PageUp => self.scroll_text(-25),
             KeyCode::PageDown => self.scroll_text(25),
+            KeyCode::Char(' ') if self.page() == Tab::Setup => self.setup_toggle(),
+            KeyCode::Char('i') if self.page() == Tab::Setup => self.setup_run(),
             KeyCode::Char(c)
                 if self.llm.input_focus && self.page() == Tab::Llm && modifiers.is_empty() =>
             {
@@ -324,6 +402,10 @@ impl App {
                 let n = self.llm.rows_len();
                 self.llm.sel = clamp(self.llm.sel, d, n);
             }
+            Tab::Setup => {
+                let n = self.setup_options_len();
+                self.setup.sel = clamp(self.setup.sel, d, n);
+            }
             _ => {}
         }
     }
@@ -335,7 +417,7 @@ impl App {
             Tab::Guides => Some(&self.content.guides[self.guides_sel].body()),
             Tab::Terms => Some(&self.content.terms[self.terms_sel].def),
             Tab::Llm => None,
-            Tab::Home => return,
+            Tab::Home | Tab::Setup => return,
         };
         let width = self.width.saturating_sub(4).max(1) as usize;
         match tab {
@@ -354,7 +436,7 @@ impl App {
                 let next = cur.saturating_add_signed(d as isize).min(total);
                 self.llm.chat_scroll = Some(next);
             }
-            Tab::Home => {}
+            Tab::Home | Tab::Setup => {}
         }
     }
 
@@ -362,11 +444,159 @@ impl App {
         if self.busy.is_some() {
             return;
         }
-        if self.page() == Tab::Llm {
-            if self.llm.input_focus {
-                self.send_message();
-            } else {
-                self.llm_action();
+        match self.page() {
+            Tab::Llm => {
+                if self.llm.input_focus {
+                    self.send_message();
+                } else {
+                    self.llm_action();
+                }
+            }
+            Tab::Setup => self.setup_next(),
+            _ => {}
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Setup wizard
+    // ------------------------------------------------------------------
+
+    fn setup_options_len(&self) -> usize {
+        match self.setup.step {
+            0 => 1,
+            1 | 2 => 2,
+            3 => 3,
+            4 => EMERGENCY_OPTIONS.len(),
+            5 => 1,
+            _ => 1,
+        }
+    }
+
+    fn setup_next(&mut self) {
+        match self.setup.step {
+            0 => {
+                self.setup.step = 1;
+                self.setup.sel = 1; // default: yes, zip
+            }
+            1 => {
+                self.setup.zip = self.setup.sel == 1;
+                self.setup.step = 2;
+                self.setup.sel = if self.setup.ollama { 1 } else { 0 };
+            }
+            2 => {
+                self.setup.ollama = self.setup.sel == 1;
+                self.setup.step = 3;
+                self.setup.sel = 0; // default: auto
+            }
+            3 => {
+                self.setup.model_choice = ["auto", "small", "medium"][self.setup.sel].to_string();
+                self.setup.step = 4;
+                self.setup.sel = 0;
+            }
+            4 => {
+                self.setup.step = 5;
+                self.setup.sel = 0;
+            }
+            5 => self.finish_setup(),
+            _ => {}
+        }
+    }
+
+    fn setup_back(&mut self) {
+        if self.setup.step > 0 {
+            self.setup.step -= 1;
+            self.setup.sel = 0;
+        }
+    }
+
+    fn setup_toggle(&mut self) {
+        if self.setup.step == 4
+            && let Some(b) = self.setup.emergency.get_mut(self.setup.sel)
+        {
+            *b = !*b;
+        }
+    }
+
+    fn setup_run(&mut self) {
+        if self.busy.is_some() {
+            return;
+        }
+        match self.setup.step {
+            2 if self.setup.sel == 1 && !self.setup.ollama_bin => self.run_ollama_install(),
+            3 => self.pull_chosen_model(),
+            _ => {}
+        }
+    }
+
+    fn run_ollama_install(&mut self) {
+        let cmd = setup::install_command(self.setup.pm);
+        self.busy_lines.clear();
+        self.busy = Some((Busy::Serve, "Installing Ollama...".to_string()));
+        llm::run_shell_async(cmd, "Installing Ollama...", self.tx.clone());
+    }
+
+    fn pull_chosen_model(&mut self) {
+        let model = match self.setup.model_choice.as_str() {
+            "medium" => setup::MEDIUM_MODEL,
+            _ => setup::SMALL_MODEL,
+        };
+        if !self.llm.alive {
+            self.setup.msg = "Ollama is not running. Start it from the LLM page first.".to_string();
+            return;
+        }
+        self.busy_lines.clear();
+        self.busy = Some((Busy::Pull, format!("Downloading {model}...")));
+        llm::pull_async(model, self.tx.clone());
+    }
+
+    fn finish_setup(&mut self) {
+        self.setup.done = true;
+        self.setup.msg.clear();
+
+        self.cfg.model_choice = self.setup.model_choice.clone();
+        self.cfg.install_ollama = self.setup.ollama;
+        self.cfg.zip_package = self.setup.zip;
+        self.cfg.emergency_modules = self
+            .setup
+            .emergency
+            .iter()
+            .enumerate()
+            .filter_map(|(i, on)| {
+                if *on {
+                    Some(EMERGENCY_OPTIONS[i].0.to_string())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        match self.cfg.model_choice.as_str() {
+            "small" => self.cfg.model = setup::SMALL_MODEL.to_string(),
+            "medium" => self.cfg.model = setup::MEDIUM_MODEL.to_string(),
+            _ => {
+                self.cfg.model = if setup::recommend(&self.setup.hw) == "medium" {
+                    setup::MEDIUM_MODEL.to_string()
+                } else {
+                    setup::SMALL_MODEL.to_string()
+                };
+            }
+        }
+        self.llm.model = self.cfg.model.clone();
+
+        match self.cfg.save() {
+            Ok(()) => self.setup.msg.push_str("Settings saved. "),
+            Err(e) => self.setup.msg.push_str(&format!("Could not save settings: {e}. ")),
+        }
+
+        if self.setup.zip {
+            let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("apocalypse"));
+            match setup::make_self_extracting(&exe) {
+                Ok(p) => self.setup.msg.push_str(&format!(
+                    "Made '{}' - one file that unpacks and runs itself.",
+                    p.display()
+                )),
+                Err(e) => self.setup
+                    .msg
+                    .push_str(&format!("Could not make the package: {e}. ")),
             }
         }
     }
@@ -486,6 +716,9 @@ impl App {
             }
             Tab::Llm => {
                 "← → pages · ↑ ↓ pick · Tab type · Enter send · PgUp/PgDn scroll · q quit"
+            }
+            Tab::Setup => {
+                "← → pages · ↑ ↓ choose · Enter next · Backspace back · Space tick · i run · q quit"
             }
         }
     }

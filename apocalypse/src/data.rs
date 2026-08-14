@@ -78,15 +78,27 @@ pub struct AppConfig {
     pub model: String,
     pub custom_model: String,
     pub system_prompt: String,
+    /// Setup answer: "auto" | "small" | "medium"
+    pub model_choice: String,
+    /// Setup answer: build a self-extracting package on finish.
+    pub zip_package: bool,
+    /// Setup answer: user wants Ollama installed.
+    pub install_ollama: bool,
+    /// Setup answer: emergency content modules the user asked to keep.
+    pub emergency_modules: Vec<String>,
 }
 
 impl Default for AppConfig {
     fn default() -> Self {
         AppConfig {
             base_url: "http://localhost:11434".to_string(),
-            model: "qwen2.5:0.5b".to_string(),
+            model: crate::setup::SMALL_MODEL.to_string(),
             custom_model: "apocalypse-troubleshooter".to_string(),
             system_prompt: DEFAULT_SYSTEM_PROMPT.to_string(),
+            model_choice: "auto".to_string(),
+            zip_package: true,
+            install_ollama: true,
+            emergency_modules: vec!["linux commands".to_string()],
         }
     }
 }
@@ -125,8 +137,39 @@ impl AppConfig {
             if let Some(x) = v.get("system_prompt").and_then(|x| x.as_str()) {
                 cfg.system_prompt = x.to_string();
             }
+            if let Some(x) = v.get("model_choice").and_then(|x| x.as_str()) {
+                cfg.model_choice = x.to_string();
+            }
+            if let Some(x) = v.get("zip_package").and_then(|x| x.as_bool()) {
+                cfg.zip_package = x;
+            }
+            if let Some(x) = v.get("install_ollama").and_then(|x| x.as_bool()) {
+                cfg.install_ollama = x;
+            }
+            if let Some(x) = v.get("emergency_modules").and_then(|x| x.as_array()) {
+                cfg.emergency_modules = x
+                    .iter()
+                    .filter_map(|m| m.as_str().map(|s| s.to_string()))
+                    .collect();
+            }
         }
         cfg
+    }
+
+    pub fn save(&self) -> std::io::Result<()> {
+        let dir = config_dir();
+        std::fs::create_dir_all(&dir)?;
+        let v = serde_json::json!({
+            "base_url": self.base_url,
+            "model": self.model,
+            "custom_model": self.custom_model,
+            "system_prompt": self.system_prompt,
+            "model_choice": self.model_choice,
+            "zip_package": self.zip_package,
+            "install_ollama": self.install_ollama,
+            "emergency_modules": self.emergency_modules,
+        });
+        std::fs::write(dir.join("config.json"), serde_json::to_string_pretty(&v)?)
     }
 }
 pub fn config_dir() -> PathBuf {

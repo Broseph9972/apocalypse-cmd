@@ -1,6 +1,7 @@
 mod app;
 mod data;
 mod llm;
+mod setup;
 mod ui;
 
 use crate::app::App;

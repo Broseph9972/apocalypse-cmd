@@ -139,8 +139,7 @@ pub fn pull_async(model: &str, tx: Sender<LlmEvent>) {
 
 /// Start the Ollama daemon in the background, then report back after a short
 /// wait so the caller can re-scan the server.
-pub fn serve_async(tx: Sender<LlmEvent>) {
-    thread::spawn(move || {
+pub fn serve_async(tx: Sender<LlmEvent>) {    thread::spawn(move || {
         match std::process::Command::new("ollama")
             .arg("serve")
             .stdin(std::process::Stdio::null())
@@ -160,6 +159,41 @@ pub fn serve_async(tx: Sender<LlmEvent>) {
                     false,
                     format!("Could not start Ollama: {}", e),
                 ));
+            }
+        }
+    });
+}
+
+/// Run a shell command (install scripts, etc.) and stream its output back.
+pub fn run_shell_async(cmd: &str, label: &str, tx: Sender<LlmEvent>) {
+    let cmd = cmd.to_string();
+    let label = label.to_string();
+    thread::spawn(move || {
+        let mut child = match std::process::Command::new("sh")
+            .arg("-c")
+            .arg(&cmd)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(e) => {
+                let _ = tx.send(LlmEvent::Done(false, format!("Could not run: {e}")));
+                return;
+            }
+        };
+        let _ = tx.send(LlmEvent::Line(label));
+        stream_stdout_stderr(&mut child, &tx);
+        match child.wait() {
+            Ok(s) if s.success() => {
+                let _ = tx.send(LlmEvent::Done(true, "Done.".to_string()));
+            }
+            Ok(s) => {
+                let _ = tx.send(LlmEvent::Done(false, format!("Command exited with {s}")));
+            }
+            Err(e) => {
+                let _ = tx.send(LlmEvent::Done(false, format!("Command failed: {e}")));
             }
         }
     });
