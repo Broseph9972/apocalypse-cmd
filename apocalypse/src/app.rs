@@ -214,6 +214,10 @@ pub struct App {
     pub tx: Sender<LlmEvent>,
     rx: Receiver<LlmEvent>,
     pub quit: bool,
+
+    /// Command the run loop should run interactively (terminal suspended)
+    /// before the next frame is drawn.
+    pending_install: Option<String>,
 }
 
 impl App {
@@ -285,6 +289,7 @@ impl App {
             tx,
             rx,
             quit: false,
+            pending_install: None,
         }
     }
 
@@ -313,6 +318,17 @@ impl App {
         } else if n == 0 {
             self.llm.sel = 0;
         }
+    }
+
+    /// Take the install command the run loop should run interactively, if any.
+    pub fn take_pending_install(&mut self) -> Option<String> {
+        self.pending_install.take()
+    }
+
+    /// Report the result of an interactive install through the normal event
+    /// path, so `pump()` drives phase advancement and status exactly as before.
+    pub fn on_install_finished(&mut self, ok: bool, msg: String) {
+        let _ = self.tx.send(LlmEvent::Done(ok, msg));
     }
 
     /// Drain messages coming back from background workers.
@@ -569,7 +585,7 @@ impl App {
         let cmd = setup::install_command(self.setup.pm);
         self.busy_lines.clear();
         self.busy = Some((Busy::Serve, "Installing Ollama...".to_string()));
-        llm::run_shell_async(cmd, "Installing Ollama...", self.tx.clone());
+        self.pending_install = Some(cmd.to_string());
     }
 
     fn pull_chosen_model(&mut self) {
@@ -629,11 +645,7 @@ impl App {
             self.setup.phase = Some(SetupPhase::Install);
             self.busy_lines.clear();
             self.busy = Some((Busy::Serve, "Installing Ollama...".to_string()));
-            llm::run_shell_async(
-                setup::install_command(self.setup.pm),
-                "Installing Ollama...",
-                self.tx.clone(),
-            );
+            self.pending_install = Some(setup::install_command(self.setup.pm).to_string());
         } else if self.cfg.install_ollama && !self.llm.alive {
             self.setup.phase = Some(SetupPhase::Serve);
             self.busy = Some((Busy::Serve, "Starting Ollama server...".to_string()));

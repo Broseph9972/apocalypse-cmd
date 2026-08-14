@@ -148,7 +148,8 @@ fn draw_home(frame: &mut Frame, area: Rect, app: &App) {
     let block = Block::bordered().border_type(BorderType::Rounded);
     let inner = block.inner(area);
     frame.render_widget(block, area);
-    let inner = inner.inner(Margin {
+    let [art_area, body_area] = v2(inner, 7);
+    let body = body_area.inner(Margin {
         horizontal: 3,
         vertical: 1,
     });
@@ -224,7 +225,6 @@ fn draw_home(frame: &mut Frame, area: Rect, app: &App) {
         ),
     ]));
 
-    let [art_area, body_area] = v2(inner, 7);
     let art: Vec<&str> = TITLE_ART.lines().map(str::trim_end).collect();
     let maxw = art.iter().map(|l| l.len()).max().unwrap_or(0);
     let art_lines: Vec<Line> = art
@@ -240,7 +240,7 @@ fn draw_home(frame: &mut Frame, area: Rect, app: &App) {
         Paragraph::new(art_lines).alignment(Alignment::Center),
         art_area,
     );
-    frame.render_widget(Paragraph::new(lines), body_area);
+    frame.render_widget(Paragraph::new(lines), body);
 }
 
 // ---------------------------------------------------------------------------
@@ -938,7 +938,7 @@ fn planned_over(app: &App) -> Option<u64> {
         .find(|d| d.mount == app.setup.main_mount)
         .or_else(|| app.setup.disks.first())?;
     let planned = planned_bytes(app);
-    (planned > disk.free).then_some(planned - disk.free)
+    (planned > disk.free).then(|| planned - disk.free)
 }
 
 fn draw_storage(frame: &mut Frame, area: Rect, app: &App) {
@@ -1058,22 +1058,32 @@ fn labeled_bar(width: u16, parts: &[(String, u64, Color)]) -> Line<'static> {
 
     let mut spans = Vec::new();
     for (i, ((label, _, color), n)) in parts.iter().zip(seg_w.iter()).enumerate() {
+        let style = Style::new().bg(*color).fg(contrast_fg(*color));
         let lw = label.chars().count();
-        let mut seg = String::new();
         if *n >= lw + 2 {
             let pad = (*n - lw) / 2;
+            let mut seg = String::new();
             seg.push_str(&" ".repeat(pad));
             seg.push_str(label);
             seg.push_str(&" ".repeat(*n - pad - lw));
+            spans.push(Span::styled(seg, style));
         } else {
-            seg.push_str(&"█".repeat(*n));
+            spans.push(Span::styled(" ".repeat(*n), style));
         }
-        spans.push(Span::styled(seg, Style::new().fg(*color)));
         if i < n_seg - 1 {
             spans.push(Span::styled("│", Style::new().fg(Color::White)));
         }
     }
     Line::from(spans)
+}
+
+/// A foreground color that stays readable on the given background.
+fn contrast_fg(bg: Color) -> Color {
+    match bg {
+        Color::Black | Color::DarkGray | Color::Red | Color::Green | Color::Yellow
+        | Color::Blue | Color::Magenta | Color::Cyan => Color::White,
+        _ => Color::Black,
+    }
 }
 
 fn fmt_score(score: u64) -> String {
@@ -1171,6 +1181,7 @@ mod tests {
     #[test]
     fn warning_when_plan_exceeds_free_space() {
         let mut app = App::new(Content::load(), AppConfig::default());
+        app.setup.model_choice = "high".to_string();
         app.setup.main_mount = "/home".to_string();
         app.setup.disks = vec![Disk {
             mount: "/home".to_string(),
